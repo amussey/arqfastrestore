@@ -21,6 +21,12 @@ pub const OS_TYPE_MAC: u8 = 1;
 #[allow(dead_code)]
 pub const OS_TYPE_WINDOWS: u8 = 2;
 
+/// Smallest possible serialised `BlobLoc` (empty identifier, null path); used
+/// only to bound pre-allocation from counts read out of untrusted bytes.
+const MIN_BLOB_LOC_BYTES: usize = 32;
+/// Smallest possible serialised (name, node) pair, for the same purpose.
+const MIN_NODE_BYTES: usize = 100;
+
 /// Location of a blob, either in a pack file or as a standalone object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlobLoc {
@@ -130,7 +136,8 @@ impl Node {
         let computer_os_type = r.read_u32_be().context("Node computer_os_type")?;
 
         let data_blob_count = r.read_u64_be().context("Node data_blob_count")?;
-        let mut data_blob_locs = Vec::with_capacity(data_blob_count as usize);
+        let mut data_blob_locs =
+            Vec::with_capacity(r.bounded_capacity(data_blob_count, MIN_BLOB_LOC_BYTES));
         for i in 0..data_blob_count {
             data_blob_locs.push(
                 BlobLoc::parse(r, tree_version)
@@ -146,7 +153,8 @@ impl Node {
         };
 
         let xattrs_count = r.read_u64_be().context("Node xattrs_count")?;
-        let mut xattrs_blob_locs = Vec::with_capacity(xattrs_count as usize);
+        let mut xattrs_blob_locs =
+            Vec::with_capacity(r.bounded_capacity(xattrs_count, MIN_BLOB_LOC_BYTES));
         for i in 0..xattrs_count {
             xattrs_blob_locs.push(
                 BlobLoc::parse(r, tree_version)
@@ -186,6 +194,29 @@ impl Node {
         } else {
             (None, None)
         };
+
+        // Tree version >= 4 appends added-time, document-id and sparse-file fields
+        // (see Arq 7 dataFormat.html). They are read only to stay in step with the
+        // byte stream; restore does not use them (sparse-file holes are not
+        // reconstructed, which is fine for ordinary files).
+        if tree_version >= 4 {
+            if !has_reparse {
+                r.skip(5).context("Node v4 reparse bytes")?;
+            }
+            r.read_i64_be().context("Node added_time_sec")?;
+            r.read_i64_be().context("Node added_time_nsec")?;
+            r.read_u32_be().context("Node document_id")?;
+            r.read_bool().context("Node has_document_id")?;
+            r.read_bool().context("Node is_sparse")?;
+            r.read_u64_be().context("Node sparse_logical_size")?;
+            let hole_count = r.read_u64_be().context("Node hole_count")?;
+            for i in 0..hole_count {
+                r.read_u64_be()
+                    .with_context(|| format!("Node hole_offset[{i}]"))?;
+                r.read_u64_be()
+                    .with_context(|| format!("Node hole_length[{i}]"))?;
+            }
+        }
 
         Ok(Self {
             is_tree,
@@ -245,15 +276,17 @@ impl Tree {
             let header_end = r.position();
 
             // Attempt 1: parse WITH reparse fields.
-            match Self::parse_nodes(&mut r, version, count, true) {
+            let first_err = match Self::parse_nodes(&mut r, version, count, true) {
                 Ok(nodes) if r.is_empty() => return Ok(Self { version, nodes }),
-                _ => {}
-            }
+                Ok(_) => anyhow::anyhow!("{} unconsumed bytes", r.remaining()),
+                Err(e) => e,
+            };
 
             // Attempt 2: rewind and parse WITHOUT reparse fields.
             r.set_position(header_end);
-            let nodes = Self::parse_nodes(&mut r, version, count, false)
-                .context("Tree::parse failed both with and without reparse fields")?;
+            let nodes = Self::parse_nodes(&mut r, version, count, false).with_context(|| {
+                format!("Tree::parse failed both with ({first_err:#}) and without reparse fields")
+            })?;
             Ok(Self { version, nodes })
         } else {
             // tree_version < 2 never has reparse fields.
@@ -269,7 +302,7 @@ impl Tree {
         count: u64,
         has_reparse: bool,
     ) -> Result<Vec<(String, Node)>> {
-        let mut nodes = Vec::with_capacity(count as usize);
+        let mut nodes = Vec::with_capacity(r.bounded_capacity(count, MIN_NODE_BYTES));
         for i in 0..count {
             let pos_before_name = r.position();
             let name = r.read_string_required().with_context(|| {
@@ -335,6 +368,108 @@ pub fn decompress_blob(data: &[u8], compression_type: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Append an Arq string (`[Bool present][u64 len][bytes]`).
+    fn put_str(out: &mut Vec<u8>, v: &str) {
+        out.push(1);
+        out.extend_from_slice(&(v.len() as u64).to_be_bytes());
+        out.extend_from_slice(v.as_bytes());
+    }
+
+    /// Serialise one empty-file node as written by Arq 7 tree version `version`.
+    fn put_file_node(out: &mut Vec<u8>, version: u32, name: &str, big: bool) {
+        put_str(out, name);
+        out.push(0); // isTree
+        out.extend_from_slice(&1u32.to_be_bytes()); // computerOSType
+        out.extend_from_slice(&0u64.to_be_bytes()); // dataBlobLocsCount
+        out.push(0); // aclBlobLocIsNotNil
+        out.extend_from_slice(&0u64.to_be_bytes()); // xattrsBlobLocCount
+        out.extend_from_slice(&7u64.to_be_bytes()); // itemSize
+        out.extend_from_slice(&1u64.to_be_bytes()); // containedFilesCount
+        for t in [1i64, 2, 3, 4, 5, 6] {
+            out.extend_from_slice(&t.to_be_bytes()); // mtime, ctime, create time
+        }
+        put_str(out, "user");
+        put_str(out, "group");
+        out.push(0); // deleted
+        out.extend_from_slice(&0i32.to_be_bytes()); // st_dev
+        out.extend_from_slice(&42u64.to_be_bytes()); // st_ino
+        out.extend_from_slice(&0o100644u32.to_be_bytes()); // st_mode
+        out.extend_from_slice(&1u32.to_be_bytes()); // st_nlink
+        out.extend_from_slice(&501u32.to_be_bytes()); // st_uid
+        out.extend_from_slice(&20u32.to_be_bytes()); // st_gid
+        out.extend_from_slice(&0i32.to_be_bytes()); // st_rdev
+        out.extend_from_slice(&0i32.to_be_bytes()); // st_flags
+        out.extend_from_slice(&0u32.to_be_bytes()); // win_attrs
+        if version >= 2 {
+            out.extend_from_slice(&0u32.to_be_bytes()); // win_reparse_tag
+            out.push(0); // win_reparse_point_is_directory
+        }
+        if version >= 4 {
+            // timestamp pair + 22 reserved bytes, the shape seen in real v4 trees
+            out.extend_from_slice(&9i64.to_be_bytes());
+            out.extend_from_slice(&10i64.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes()); // document_id
+            out.push(u8::from(!name.starts_with("noflag"))); // has_document_id
+            out.push(u8::from(big)); // is_sparse
+            out.extend_from_slice(&4_194_304u64.to_be_bytes()); // sparse_logical_size
+            if big {
+                out.extend_from_slice(&2u64.to_be_bytes()); // hole_count
+                for v in [0u64, 4096, 8192, 4096] {
+                    out.extend_from_slice(&v.to_be_bytes()); // (offset, length) x2
+                }
+            } else {
+                out.extend_from_slice(&0u64.to_be_bytes());
+            }
+        }
+    }
+
+    fn build_tree(version: u32, names: &[&str]) -> Vec<u8> {
+        // Nodes whose name starts with "big" carry the second v4 field group.
+        let mut out = Vec::new();
+        out.extend_from_slice(&version.to_be_bytes());
+        out.extend_from_slice(&(names.len() as u64).to_be_bytes());
+        for n in names {
+            put_file_node(&mut out, version, n, n.starts_with("big"));
+        }
+        out
+    }
+
+    #[test]
+    fn parses_tree_versions_2_and_3() {
+        for v in [2, 3] {
+            let t = Tree::parse(&build_tree(v, &["a", "b"])).unwrap();
+            assert_eq!(t.version, v);
+            assert_eq!(t.nodes.len(), 2);
+        }
+    }
+
+    #[test]
+    fn parses_tree_version_4_node_tail() {
+        let t = Tree::parse(&build_tree(4, &["a", "big1", "noflag", "c"])).unwrap();
+        assert_eq!(t.version, 4);
+        let names: Vec<_> = t.nodes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a", "big1", "noflag", "c"]);
+        assert_eq!(t.nodes[3].1.mac_st_uid, 501);
+        assert_eq!(t.nodes[0].1.win_reparse_tag, Some(0));
+    }
+
+    #[test]
+    fn corrupt_counts_fail_without_huge_allocation() {
+        // Node count u64::MAX: must be a parse error, not a capacity-overflow panic.
+        let mut data = 2u32.to_be_bytes().to_vec();
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(Tree::parse(&data).is_err());
+
+        // One node whose data_blob_count is u64::MAX.
+        let mut data = 2u32.to_be_bytes().to_vec();
+        data.extend_from_slice(&1u64.to_be_bytes());
+        put_str(&mut data, "f");
+        data.push(0); // isTree
+        data.extend_from_slice(&1u32.to_be_bytes()); // computerOSType
+        data.extend_from_slice(&u64::MAX.to_be_bytes()); // dataBlobLocsCount
+        assert!(Tree::parse(&data).is_err());
+    }
 
     #[test]
     fn lz4_too_short() {

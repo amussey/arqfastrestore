@@ -13,9 +13,11 @@ use tracing_subscriber::EnvFilter;
 
 mod crypto;
 mod format;
+mod identifier;
 mod restore;
 mod scan;
 mod storage;
+mod verify;
 
 use crypto::{Arq5Keys, Arq7Keys, decrypt_arq5_object, decrypt_arq7_object};
 
@@ -27,7 +29,10 @@ use crypto::{Arq5Keys, Arq7Keys, decrypt_arq5_object, decrypt_arq7_object};
 /// - `password` provided → return it as-is
 /// - `password_file` provided → read the file, split by newlines, trim each
 ///   line, filter empty lines, join with `","`. Errors if the result is empty.
-fn resolve_password(password: Option<String>, password_file: Option<String>) -> anyhow::Result<String> {
+fn resolve_password(
+    password: Option<String>,
+    password_file: Option<String>,
+) -> anyhow::Result<String> {
     match (password, password_file) {
         (Some(_), Some(_)) => bail!("cannot specify both --password and --password-file"),
         (None, None) => bail!("one of --password or --password-file is required"),
@@ -49,9 +54,12 @@ fn resolve_password(password: Option<String>, password_file: Option<String>) -> 
     }
 }
 use format::arq5_adapter::{arq5_tree_to_tree, blob_key_to_blob_loc, strip_encrypted_prefix};
-use format::{Arq5Commit, Arq5Tree, BackupRecord, PackIndexDb, list_all_backup_folders, read_arq5_computer_info, read_backup_config};
-use restore::{RestoreEngine, RestoreStats, TreeCache, TreeParseFn};
+use format::{
+    Arq5Commit, Arq5Tree, BackupRecord, PackIndexDb, list_all_backup_folders,
+    read_arq5_computer_info, read_backup_config,
+};
 use restore::csv_restore::{UuidContext, items_from_csv};
+use restore::{RestoreEngine, RestoreStats, TreeCache, TreeParseFn};
 use storage::{DecryptFn, LocalStorage};
 
 #[derive(Parser)]
@@ -154,6 +162,120 @@ enum Commands {
         /// network storage to keep the CPU/decrypt pipeline saturated.
         #[arg(long, default_value = "1")]
         pack_concurrency: usize,
+
+        /// Verify every blob's content against its identifier (sha256(salt||data)) while
+        /// restoring, on top of the always-on HMAC check. Mismatching files are reported
+        /// as failed. Arq 7 encrypted repositories only.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Verify repository integrity without restoring anything (read-only).
+    ///
+    /// Checks every backup record, walks every tree, and for every referenced
+    /// blob checks the file exists, the range fits, the ARQO HMAC-SHA256,
+    /// decryption, decompression and the blob identifier. Reports damaged packs
+    /// and the files that depend on them.
+    /// Exit status: 0 = clean, 2 = damage found, 1 = could not run.
+    Verify {
+        /// Path to the Arq plan directory (the <plan-uuid> folder)
+        #[arg(short, long)]
+        backup_path: String,
+
+        /// Backup encryption password. Use --password-file to avoid quoting special characters.
+        #[arg(short, long, env = "ARQ_PASSWORD")]
+        password: Option<String>,
+
+        /// Path to a file containing one password per line. Alternative to --password.
+        #[arg(long)]
+        password_file: Option<String>,
+
+        /// Number of parallel worker threads (default: number of CPU cores)
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+
+        /// Print the full report as JSON on stdout instead of text
+        #[arg(long)]
+        json: bool,
+
+        /// Write a CSV of damaged blobs and the files that use them
+        #[arg(long)]
+        report: Option<String>,
+
+        /// Maximum affected files to print in the text report
+        #[arg(long, default_value = "50")]
+        max_files: usize,
+
+        /// Skip recomputing blob identifiers (HMAC/decrypt/decompress checks still run)
+        #[arg(long)]
+        no_identifier_check: bool,
+
+        /// Verify only the newest N backup records (much faster; default: all)
+        #[arg(long)]
+        latest: Option<usize>,
+    },
+    /// Restore one file or folder from one backup record (Arq7 only)
+    RestorePath {
+        /// Path to the Arq plan folder (the UUID directory)
+        #[arg(short, long)]
+        backup_path: String,
+
+        /// Backup encryption password. Prefer --password-file.
+        #[arg(short, long, env = "ARQ_PASSWORD")]
+        password: Option<String>,
+
+        /// Path to a file containing the password (one line).
+        #[arg(long)]
+        password_file: Option<String>,
+
+        /// Which backup record: a Unix timestamp as shown by `list`, `latest`,
+        /// `before:<rfc3339>` (newest record strictly before that instant) or
+        /// `near:<rfc3339>` (closest record in either direction).
+        /// Example: --record before:2026-11-01T12:50:00Z
+        #[arg(long)]
+        record: String,
+
+        /// File or folder to restore, relative to the backed-up root
+        /// (e.g. src/project/file.json, no leading slash needed).
+        #[arg(long)]
+        path: String,
+
+        /// Destination directory. The relative path is recreated beneath it.
+        #[arg(short, long)]
+        dest: String,
+
+        /// Resolve the record and path and print what would be restored, writing nothing
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Tree cache database path (keep it off the backup volume)
+        #[arg(long)]
+        cache_path: Option<String>,
+
+        /// Disable the persistent tree cache
+        #[arg(long)]
+        no_cache: bool,
+
+        /// Number of parallel worker threads (default: number of CPU cores)
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+
+        /// Print detailed timing and I/O statistics after the restore
+        #[arg(long)]
+        verbose: bool,
+
+        /// Number of pack files to process concurrently (default: 1).
+        ///
+        /// Use 1 (default) for spinning disks and USB storage. Use 4-8 for
+        /// SSDs or fast network storage.
+        #[arg(long, default_value = "1")]
+        pack_concurrency: usize,
+
+        /// Verify every blob's content against its identifier while restoring,
+        /// on top of the always-on HMAC check. The identifier formula is
+        /// calibrated on the repository first; if it cannot be reproduced the
+        /// identifier check is skipped with a warning. Arq 7 encrypted only.
+        #[arg(long)]
+        verify: bool,
     },
     /// Restore specific files from a scan CSV (rows with action=restore)
     RestoreFromCsv {
@@ -193,9 +315,24 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
 
+        /// Tree cache database path (keep it off the backup volume)
+        #[arg(long)]
+        cache_path: Option<String>,
+
+        /// Disable the persistent tree cache
+        #[arg(long)]
+        no_cache: bool,
+
         /// Number of pack files to process concurrently (default: 1)
         #[arg(long, default_value = "1")]
         pack_concurrency: usize,
+
+        /// Verify every blob's content against its identifier while restoring,
+        /// on top of the always-on HMAC check. The identifier formula is
+        /// calibrated per plan first; if it cannot be reproduced the identifier
+        /// check is skipped for that plan with a warning. Arq 7 encrypted only.
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -210,6 +347,30 @@ enum BackupFormat {
     Unencrypted,
 }
 
+/// Derive keys with `password`, which may hold several candidates.
+///
+/// `--password-file` with more than one line is passed around as the lines
+/// joined with commas (the form `scan` and `restore-from-csv` split and try in
+/// turn). The single-plan commands used the joined string as one password, so
+/// a two-line password file always failed with "wrong password?". The whole
+/// string is tried first, so a password that itself contains a comma still
+/// works; then each comma-separated candidate. The error of the first attempt
+/// is returned when none matches.
+fn first_matching_password<K>(password: &str, derive: impl Fn(&str) -> Result<K>) -> Result<K> {
+    let first_err = match derive(password) {
+        Ok(keys) => return Ok(keys),
+        Err(e) => e,
+    };
+    if password.contains(',') {
+        for candidate in password.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            if let Ok(keys) = derive(candidate) {
+                return Ok(keys);
+            }
+        }
+    }
+    Err(first_err)
+}
+
 /// Detect the backup format by checking for known key files.
 ///
 /// Priority:
@@ -221,8 +382,8 @@ fn detect_format(backup_path: &Path, password: &str) -> Result<BackupFormat> {
     if arq7_key_path.exists() {
         let dat = std::fs::read(&arq7_key_path)
             .with_context(|| format!("reading {}", arq7_key_path.display()))?;
-        let keys =
-            Arq7Keys::from_dat(&dat, password).context("deriving keys from encryptedkeyset.dat")?;
+        let keys = first_matching_password(password, |pw| Arq7Keys::from_dat(&dat, pw))
+            .context("deriving keys from encryptedkeyset.dat")?;
         return Ok(BackupFormat::Arq7(keys));
     }
 
@@ -230,8 +391,8 @@ fn detect_format(backup_path: &Path, password: &str) -> Result<BackupFormat> {
     if arq5_key_path.exists() {
         let dat = std::fs::read(&arq5_key_path)
             .with_context(|| format!("reading {}", arq5_key_path.display()))?;
-        let keys =
-            Arq5Keys::from_dat(&dat, password).context("deriving keys from encryptionv2.dat")?;
+        let keys = first_matching_password(password, |pw| Arq5Keys::from_dat(&dat, pw))
+            .context("deriving keys from encryptionv2.dat")?;
         return Ok(BackupFormat::Arq5(keys));
     }
 
@@ -239,8 +400,13 @@ fn detect_format(backup_path: &Path, password: &str) -> Result<BackupFormat> {
 }
 
 fn main() -> Result<()> {
+    // Without RUST_LOG the default filter shows errors only, which hid every
+    // `warn!` (unreadable trees, records and blobs that were skipped). A restore
+    // tool must not skip data silently, so warnings are on unless RUST_LOG says
+    // otherwise.
+    let log_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(log_filter)
         .with_writer(std::io::stderr)
         .init();
 
@@ -281,8 +447,11 @@ fn main() -> Result<()> {
                     for r in records {
                         let complete = if r.is_complete { "" } else { " [incomplete]" };
                         println!(
-                            "  timestamp={}  arq={}{}",
-                            r.timestamp, r.arq_version, complete
+                            "  timestamp={}  date={}  arq={}{}",
+                            r.timestamp,
+                            format_rfc3339(r.timestamp),
+                            r.arq_version,
+                            complete
                         );
                     }
                 }
@@ -369,9 +538,11 @@ fn main() -> Result<()> {
                                     }
                                     if let Some(ref root) = storage_override {
                                         for (folder_uuid, _, _) in &folders {
-                                            storage_root_map.insert(folder_uuid.clone(), root.clone());
+                                            storage_root_map
+                                                .insert(folder_uuid.clone(), root.clone());
                                             // Arq5: each folder uses same parse_tree (bucket-aware closure).
-                                            parse_tree_map.insert(folder_uuid.clone(), parse_tree.clone());
+                                            parse_tree_map
+                                                .insert(folder_uuid.clone(), parse_tree.clone());
                                         }
                                     }
                                     all_folders.extend(folders);
@@ -387,7 +558,9 @@ fn main() -> Result<()> {
                     }
                 }
                 if !found {
-                    eprintln!("scan: skipping {uuid_name} (no matching password or unsupported format)");
+                    eprintln!(
+                        "scan: skipping {uuid_name} (no matching password or unsupported format)"
+                    );
                 }
             }
 
@@ -396,8 +569,8 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let parse_tree = scan_parse_tree
-                .context("no parse_tree function — all UUID dirs failed to open")?;
+            let parse_tree =
+                scan_parse_tree.context("no parse_tree function — all UUID dirs failed to open")?;
 
             let config = scan::ScanConfig {
                 storage_root,
@@ -407,8 +580,6 @@ fn main() -> Result<()> {
                 parse_tree_map,
                 filter,
                 files_only: true,
-                tree_cache: open_tree_cache(false, None, false)?
-                    .map(std::sync::Arc::new),
             };
 
             let stdout = std::io::stdout();
@@ -428,6 +599,7 @@ fn main() -> Result<()> {
             cache_path,
             no_cache,
             pack_concurrency,
+            verify,
         } => {
             let password = resolve_password(password, password_file)?;
             if let Some(n) = threads {
@@ -439,11 +611,34 @@ fn main() -> Result<()> {
 
             let bp = PathBuf::from(&backup_path);
             let fmt = detect_format(&bp, &password)?;
+            if verify {
+                match &fmt {
+                    BackupFormat::Arq7(keys) => {
+                        let folders = list_backup_folders_all_plans(
+                            &LocalStorage::new(&backup_path),
+                            Some(keys),
+                        )?;
+                        arm_identifier_check(
+                            &arq7_storage_root(&backup_path),
+                            keys,
+                            folders.iter().flat_map(|(_, _, recs)| recs.iter()),
+                        );
+                    }
+                    _ => bail!("--verify needs an encrypted Arq 7 repository"),
+                }
+            }
 
             match fmt {
                 BackupFormat::Arq5(keys) => {
                     restore_arq5(
-                        &bp, keys, &dest, timestamp, dry_run, verbose, cache_path, no_cache,
+                        &bp,
+                        keys,
+                        &dest,
+                        timestamp,
+                        dry_run,
+                        verbose,
+                        cache_path,
+                        no_cache,
                         pack_concurrency,
                     )?;
                 }
@@ -477,6 +672,105 @@ fn main() -> Result<()> {
 
             Ok(())
         }
+        Commands::Verify {
+            backup_path,
+            password,
+            password_file,
+            threads,
+            json,
+            report,
+            max_files,
+            no_identifier_check,
+            latest,
+        } => {
+            let password = resolve_password(password, password_file)?;
+            if let Some(n) = threads {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build_global()
+                    .ok();
+            }
+            let plan_dir = PathBuf::from(&backup_path);
+            let BackupFormat::Arq7(keys) = detect_format(&plan_dir, &password)? else {
+                bail!(
+                    "verify supports encrypted Arq 7 plan directories only (no encryptedkeyset.dat found)"
+                );
+            };
+            let storage_root = plan_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let opts = verify::VerifyOptions {
+                storage_root,
+                plan_dir,
+                keys,
+                check_identifier: !no_identifier_check,
+                json,
+                report_csv: report.map(PathBuf::from),
+                max_files_printed: max_files,
+                latest,
+            };
+            let rep = verify::run(&opts)?;
+            if opts.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                verify::print_text(&rep, opts.max_files_printed);
+            }
+            if !rep.is_clean() {
+                std::process::exit(2);
+            }
+            // The verification itself finished and is printed above, but the
+            // damage CSV the user asked for does not exist: not a success.
+            if rep.report_write_failed() {
+                bail!("the --report file could not be written");
+            }
+            Ok(())
+        }
+        Commands::RestorePath {
+            backup_path,
+            password,
+            password_file,
+            record,
+            path,
+            dest,
+            dry_run,
+            cache_path,
+            no_cache,
+            threads,
+            verbose,
+            pack_concurrency,
+            verify,
+        } => {
+            let password = resolve_password(password, password_file)?;
+            if let Some(n) = threads {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build_global()
+                    .ok();
+            }
+            let bp = PathBuf::from(&backup_path);
+            let keys = match detect_format(&bp, &password)? {
+                BackupFormat::Arq7(k) => Some(k),
+                BackupFormat::Unencrypted => None,
+                BackupFormat::Arq5(_) => bail!("restore-path supports Arq7 backups only"),
+            };
+            if verify && keys.is_none() {
+                bail!("--verify needs an encrypted Arq 7 repository");
+            }
+            restore_path_arq7(
+                &backup_path,
+                keys,
+                &record,
+                &path,
+                &dest,
+                dry_run,
+                cache_path,
+                no_cache,
+                verbose,
+                pack_concurrency,
+                verify,
+            )
+        }
         Commands::RestoreFromCsv {
             csv,
             backup_path,
@@ -486,7 +780,10 @@ fn main() -> Result<()> {
             threads,
             dry_run,
             verbose,
+            cache_path,
+            no_cache,
             pack_concurrency,
+            verify,
         } => {
             let password = resolve_password(password, password_file)?;
             if let Some(n) = threads {
@@ -503,7 +800,10 @@ fn main() -> Result<()> {
                 &dest,
                 dry_run,
                 verbose,
+                cache_path,
+                no_cache,
                 pack_concurrency,
+                verify,
             )?;
             Ok(())
         }
@@ -513,6 +813,85 @@ fn main() -> Result<()> {
 // ---------------------------------------------------------------------------
 // Restore-from-CSV path
 // ---------------------------------------------------------------------------
+
+/// Storage root for an Arq 7 plan: blob `relativePath`s include the plan UUID
+/// directory, so the root is the parent of the plan directory.
+fn arq7_storage_root(plan_dir: &str) -> PathBuf {
+    PathBuf::from(plan_dir)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(plan_dir))
+}
+
+/// Arm `--verify` for one Arq 7 plan.
+///
+/// The blob-identifier formula is calibrated the same way `verify` does it
+/// (see [`identifier`]): the root trees named by the backup records are read
+/// and the first candidate formula that reproduces all of their identifiers is
+/// used. If no formula fits (or no root tree can be read), a warning is printed
+/// and the identifier check stays off for this plan; the always-on HMAC check
+/// still runs. Returns whether the check was armed.
+fn arm_identifier_check<'a>(
+    storage_root: &Path,
+    keys: &Arq7Keys,
+    records: impl IntoIterator<Item = &'a BackupRecord>,
+) -> bool {
+    use identifier::{Sample, pick_formula};
+    use std::collections::HashSet;
+
+    let owned = Arq7Keys {
+        keys: keys.keys.clone(),
+    };
+    let storage: Arc<dyn storage::Storage> = Arc::new(LocalStorage::new(storage_root));
+    let decrypt: DecryptFn = Arc::new(move |data: &[u8]| decrypt_arq7_object(data, &owned));
+    let reader = storage::BlobReader::new(storage, Some(decrypt));
+
+    // Newest records first: they are the most likely to be intact.
+    let mut records: Vec<&BackupRecord> = records.into_iter().collect();
+    records.sort_by_key(|r| std::cmp::Reverse(r.timestamp));
+
+    let mut seen = HashSet::new();
+    let mut parts: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
+    for loc in records.iter().filter_map(|r| r.root_tree_blob_loc.as_ref()) {
+        if parts.len() >= 64 {
+            break;
+        }
+        if !seen.insert(loc.identifier.clone()) {
+            continue;
+        }
+        if let Ok((comp, plain)) = reader.read_blob_parts(loc) {
+            parts.push((loc.identifier.clone(), comp, plain));
+        }
+    }
+    let samples: Vec<Sample> = parts
+        .iter()
+        .map(|(id, comp, plain)| Sample {
+            identifier: id,
+            comp,
+            plain,
+        })
+        .collect();
+    match pick_formula(&keys.keys[2], &samples) {
+        Some(f) => {
+            eprintln!(
+                "verify: blob identifier = {} (calibrated on {} root tree(s))",
+                f.name(),
+                samples.len()
+            );
+            storage::enable_identifier_verification(keys.keys[2].clone(), f);
+            true
+        }
+        None => {
+            eprintln!(
+                "warning: --verify could not reproduce the blob identifiers of {} root tree(s) in {}; \
+                 identifier check disabled for this plan (HMAC check still on)",
+                samples.len(),
+                storage_root.display()
+            );
+            false
+        }
+    }
+}
 
 /// Restore specific files listed in a scan CSV (rows with `action=restore`).
 ///
@@ -529,7 +908,10 @@ fn restore_from_csv(
     dest: &str,
     dry_run: bool,
     verbose: bool,
+    cache_path: Option<String>,
+    no_cache: bool,
     pack_concurrency: usize,
+    verify: bool,
 ) -> Result<()> {
     use restore::csv_restore::UuidContext;
 
@@ -559,6 +941,7 @@ fn restore_from_csv(
     // - Arq5: bucket UUIDs
     let mut uuid_contexts: std::collections::HashMap<String, UuidContext> =
         std::collections::HashMap::new();
+    let mut verify_armed = false;
 
     for uuid_dir in &uuid_dirs {
         let uuid_name = uuid_dir
@@ -571,11 +954,31 @@ fn restore_from_csv(
             match detect_format(uuid_dir, pw) {
                 Err(_) => continue,
                 Ok(fmt) => {
+                    let verify_keys = match &fmt {
+                        BackupFormat::Arq7(k) => Some(Arq7Keys {
+                            keys: k.keys.clone(),
+                        }),
+                        _ => None,
+                    };
                     match build_uuid_contexts(uuid_dir, &storage_root_arq7, &uuid_name, fmt) {
                         Err(e) => {
                             tracing::warn!("csv-restore: skipping {uuid_name}: {e}");
                         }
                         Ok(contexts) => {
+                            if verify {
+                                match &verify_keys {
+                                    Some(k) => {
+                                        verify_armed |= arm_identifier_check(
+                                            &storage_root_arq7,
+                                            k,
+                                            contexts.iter().flat_map(|(_, c)| c.records.iter()),
+                                        );
+                                    }
+                                    None => eprintln!(
+                                        "warning: --verify skipped for {uuid_name}: needs an encrypted Arq 7 repository"
+                                    ),
+                                }
+                            }
                             for (source_uuid, ctx) in contexts {
                                 uuid_contexts.insert(source_uuid, ctx);
                             }
@@ -594,8 +997,11 @@ fn restore_from_csv(
     if uuid_contexts.is_empty() {
         bail!("No accessible backup sets found — check --backup-path and --password");
     }
+    if verify && !verify_armed {
+        eprintln!("warning: --verify is not active for any backup set; only the HMAC check runs");
+    }
 
-    let cache = open_tree_cache(false, None, verbose)?;
+    let cache = open_tree_cache(no_cache, cache_path, verbose)?;
     let dest_root = PathBuf::from(dest);
 
     let (items, not_found) = items_from_csv(
@@ -707,6 +1113,15 @@ fn restore_from_csv(
         );
     }
 
+    fail_if_items_failed(&stats)?;
+    // A row the user marked for restore that was found nowhere is a failed
+    // restore of that file, so it must not end with exit status 0 either.
+    if !not_found.is_empty() {
+        bail!(
+            "{} file(s) from the CSV were not found in any snapshot",
+            not_found.len()
+        );
+    }
     Ok(())
 }
 
@@ -769,7 +1184,10 @@ fn build_uuid_contexts(
             }
 
             if contexts.is_empty() {
-                bail!("no unencrypted backup folders found in {}", uuid_dir.display());
+                bail!(
+                    "no unencrypted backup folders found in {}",
+                    uuid_dir.display()
+                );
             }
 
             Ok(contexts)
@@ -903,7 +1321,7 @@ fn restore_arq7(
     );
     let stats = engine.restore(record)?;
     print_restore_stats(&stats, dry_run);
-    Ok(())
+    fail_if_items_failed(&stats)
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,7 +1426,7 @@ fn restore_arq5(
     );
     let stats = engine.restore(record)?;
     print_restore_stats(&stats, dry_run);
-    Ok(())
+    fail_if_items_failed(&stats)
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,7 +1564,10 @@ fn list_arq5_buckets(
             timestamp: commit.creation_date_ms.unwrap_or(0) / 1000,
             root_tree_blob_loc: root_blob_loc,
             local_path: local_path.clone(),
-            arq_version: commit.arq_version.clone().unwrap_or_else(|| "arq5".to_owned()),
+            arq_version: commit
+                .arq_version
+                .clone()
+                .unwrap_or_else(|| "arq5".to_owned()),
             is_complete: commit.is_complete,
         };
 
@@ -1226,9 +1647,7 @@ fn walk_arq5_commit_chain(
         ) {
             Ok(d) => d,
             Err(e) => {
-                tracing::warn!(
-                    "bucket {bucket_uuid}: stopping chain walk at {parent_sha1}: {e:#}"
-                );
+                tracing::warn!("bucket {bucket_uuid}: stopping chain walk at {parent_sha1}: {e:#}");
                 break;
             }
         };
@@ -1539,6 +1958,20 @@ fn open_tree_cache(
     }
 }
 
+/// Turn failed items into a non-zero exit status.
+///
+/// Everything that could be restored has been restored and the statistics are
+/// printed by now; this only makes sure a script checking `$?` (or a person
+/// reading the last line) cannot take a partial restore for a complete one.
+/// `restore` and `restore-from-csv` used to exit 0 here while `restore-path`
+/// failed.
+fn fail_if_items_failed(stats: &RestoreStats) -> Result<()> {
+    if stats.files_failed > 0 {
+        bail!("{} item(s) failed to restore", stats.files_failed);
+    }
+    Ok(())
+}
+
 /// Print restore completion statistics.
 fn print_restore_stats(stats: &RestoreStats, dry_run: bool) {
     let label = if dry_run {
@@ -1642,16 +2075,12 @@ type ScanContext = (
     Option<DecryptFn>,
     TreeParseFn,
     std::collections::HashMap<String, (String, String)>,
-    Option<PathBuf>,  // per-UUID storage root override (Arq5)
+    Option<PathBuf>, // per-UUID storage root override (Arq5)
 );
 
 /// Build the folder list, decrypt function, tree-parse function, and plan
 /// metadata map needed for a scan run.
-fn build_scan_context(
-    bp: &Path,
-    backup_path: &str,
-    fmt: BackupFormat,
-) -> Result<ScanContext> {
+fn build_scan_context(bp: &Path, backup_path: &str, fmt: BackupFormat) -> Result<ScanContext> {
     // Plan UUID is the directory name of backup_path.
     let plan_uuid = bp
         .file_name()
@@ -1667,7 +2096,10 @@ fn build_scan_context(
             let (computer_name, backup_name) = read_backup_config(&storage, "");
             let mut plan_meta = std::collections::HashMap::new();
             for (folder_uuid, _, _) in &folders {
-                plan_meta.insert(folder_uuid.clone(), (computer_name.clone(), backup_name.clone()));
+                plan_meta.insert(
+                    folder_uuid.clone(),
+                    (computer_name.clone(), backup_name.clone()),
+                );
             }
             // Also store under plan_uuid itself for lookup convenience.
             plan_meta.insert(plan_uuid, (computer_name, backup_name));
@@ -1684,7 +2116,10 @@ fn build_scan_context(
             let (computer_name, backup_name) = read_backup_config(&storage, "");
             let mut plan_meta = std::collections::HashMap::new();
             for (folder_uuid, _, _) in &folders {
-                plan_meta.insert(folder_uuid.clone(), (computer_name.clone(), backup_name.clone()));
+                plan_meta.insert(
+                    folder_uuid.clone(),
+                    (computer_name.clone(), backup_name.clone()),
+                );
             }
             plan_meta.insert(plan_uuid, (computer_name, backup_name));
             use crate::format::arq7::Tree;
@@ -1699,12 +2134,20 @@ fn build_scan_context(
             }
 
             // For Arq5, read computer name from the `computerinfo` plist in the plan root.
-            let (computer_name, _user_name) = read_arq5_computer_info(&LocalStorage::new(backup_path));
-            let computer_name = if computer_name.is_empty() { plan_uuid.clone() } else { computer_name };
+            let (computer_name, _user_name) =
+                read_arq5_computer_info(&LocalStorage::new(backup_path));
+            let computer_name = if computer_name.is_empty() {
+                plan_uuid.clone()
+            } else {
+                computer_name
+            };
             let backup_name = String::from("Arq5 backup");
             let mut plan_meta = std::collections::HashMap::new();
             for (folder_uuid, _, _) in &folders {
-                plan_meta.insert(folder_uuid.clone(), (computer_name.clone(), backup_name.clone()));
+                plan_meta.insert(
+                    folder_uuid.clone(),
+                    (computer_name.clone(), backup_name.clone()),
+                );
             }
             plan_meta.insert(plan_uuid.clone(), (computer_name, backup_name));
 
@@ -1752,11 +2195,7 @@ fn build_scan_context(
                     all_blob_dbs.iter().zip(all_tree_dbs.iter())
                 {
                     match format::arq5_adapter::arq5_tree_to_tree(
-                        &arq5_tree,
-                        blob_db,
-                        blob_dir,
-                        tree_db,
-                        tree_dir,
+                        &arq5_tree, blob_db, blob_dir, tree_db, tree_dir,
                     ) {
                         Ok(tree) => return Ok(tree),
                         Err(e) => last_err = e,
@@ -1767,9 +2206,256 @@ fn build_scan_context(
 
             // Arq5 storage root is the UUID dir itself (BlobLoc paths are relative to it).
             let storage_root_override = Some(bp.to_path_buf());
-            Ok((folders, decrypt, parse_tree, plan_meta, storage_root_override))
+            Ok((
+                folders,
+                decrypt,
+                parse_tree,
+                plan_meta,
+                storage_root_override,
+            ))
         }
     }
+}
+
+/// How `restore-path --record` picks a backup record.
+#[derive(Debug, PartialEq, Eq)]
+enum RecordSelector {
+    Latest,
+    Timestamp(u64),
+    /// Newest record with timestamp strictly before the instant.
+    Before(u64),
+    /// Record closest to the instant (ties go to the earlier one).
+    Near(u64),
+}
+
+fn parse_record_selector(s: &str) -> Result<RecordSelector> {
+    if s == "latest" {
+        return Ok(RecordSelector::Latest);
+    }
+    if let Some(t) = s.strip_prefix("before:") {
+        // Record timestamps are whole seconds. "Strictly before 12:50:00.9"
+        // includes a record at 12:50:00, so a fractional instant rounds up.
+        let (secs, has_fraction) = parse_rfc3339_parts(t)?;
+        return Ok(RecordSelector::Before(secs + u64::from(has_fraction)));
+    }
+    if let Some(t) = s.strip_prefix("near:") {
+        return Ok(RecordSelector::Near(parse_rfc3339(t)?));
+    }
+    s.parse::<u64>()
+        .map(RecordSelector::Timestamp)
+        .map_err(|_| anyhow::anyhow!("--record must be a timestamp, 'latest', 'before:<rfc3339>' or 'near:<rfc3339>', got '{s}'"))
+}
+
+fn select_record_by<'a>(
+    folders: &'a [(String, String, Vec<BackupRecord>)],
+    sel: &RecordSelector,
+) -> Option<&'a BackupRecord> {
+    let all = folders
+        .iter()
+        .flat_map(|(_, _, rs)| rs.iter())
+        .filter(|r| r.root_tree_blob_loc.is_some());
+    match *sel {
+        RecordSelector::Latest => all.max_by_key(|r| r.timestamp),
+        RecordSelector::Timestamp(t) => all.into_iter().find(|r| r.timestamp == t),
+        RecordSelector::Before(t) => all.filter(|r| r.timestamp < t).max_by_key(|r| r.timestamp),
+        // Key puts the earlier record first on a tie (Reverse timestamp as tiebreak).
+        RecordSelector::Near(t) => all.min_by_key(|r| (r.timestamp.abs_diff(t), r.timestamp)),
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Format Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+fn format_rfc3339(ts: u64) -> String {
+    let days = (ts / 86400) as i64;
+    let rem = ts % 86400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Parse `YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)` to Unix seconds
+/// (the fraction is dropped).
+fn parse_rfc3339(s: &str) -> Result<u64> {
+    parse_rfc3339_parts(s).map(|(secs, _)| secs)
+}
+
+/// Number of days in `month` (1-12) of `year` in the Gregorian calendar.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+/// Like [`parse_rfc3339`], also reporting whether a non-zero fraction of a
+/// second was present.
+fn parse_rfc3339_parts(s: &str) -> Result<(u64, bool)> {
+    let err = || anyhow::anyhow!("invalid RFC 3339 time '{s}' (want e.g. 2026-11-01T12:50:00Z)");
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !(b[10] == b'T' || b[10] == b't' || b[10] == b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return Err(err());
+    }
+    let num = |a: usize, z: usize| -> Result<i64> {
+        s.get(a..z).and_then(|t| t.parse().ok()).ok_or_else(err)
+    };
+    let (y, mo, d, h, mi, sec) = (
+        num(0, 4)?,
+        num(5, 7)?,
+        num(8, 10)?,
+        num(11, 13)?,
+        num(14, 16)?,
+        num(17, 19)?,
+    );
+    // A day that does not exist (2026-02-31) used to be accepted and silently
+    // became a date in the following month.
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || sec > 60
+    {
+        return Err(err());
+    }
+    let mut i = 19;
+    let mut has_fraction = false;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while let Some(digit) = b.get(i).filter(|c| c.is_ascii_digit()) {
+            has_fraction |= *digit != b'0';
+            i += 1;
+        }
+    }
+    let offset = match &s[i..] {
+        "Z" | "z" => 0,
+        o if o.len() == 6 && (o.starts_with('+') || o.starts_with('-')) && &o[3..4] == ":" => {
+            let hh: i64 = o[1..3].parse().map_err(|_| err())?;
+            let mm: i64 = o[4..6].parse().map_err(|_| err())?;
+            let v = hh * 3600 + mm * 60;
+            if o.starts_with('-') { -v } else { v }
+        }
+        _ => return Err(err()),
+    };
+    let t = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - offset;
+    let secs = u64::try_from(t).map_err(|_| err())?;
+    Ok((secs, has_fraction))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_path_arq7(
+    backup_path: &str,
+    keys: Option<Arq7Keys>,
+    record_sel: &str,
+    rel_path: &str,
+    dest: &str,
+    dry_run: bool,
+    cache_path: Option<String>,
+    no_cache: bool,
+    verbose: bool,
+    pack_concurrency: usize,
+    verify: bool,
+) -> Result<()> {
+    let sel = parse_record_selector(record_sel)?;
+    let storage = LocalStorage::new(backup_path);
+    let folders = list_backup_folders_all_plans(&storage, keys.as_ref())?;
+    if verify && let Some(k) = keys.as_ref() {
+        arm_identifier_check(
+            &arq7_storage_root(backup_path),
+            k,
+            folders.iter().flat_map(|(_, _, recs)| recs.iter()),
+        );
+    }
+    let record = select_record_by(&folders, &sel)
+        .with_context(|| format!("no backup record matches --record {record_sel}"))?;
+    println!(
+        "Record timestamp={} date={} folder={} complete={}",
+        record.timestamp,
+        format_rfc3339(record.timestamp),
+        record.local_path,
+        record.is_complete
+    );
+    let root_loc = record
+        .root_tree_blob_loc
+        .as_ref()
+        .context("record has no root tree")?;
+
+    // Same layout rule as restore_arq7: blob relativePaths include the plan UUID dir.
+    let blob_storage_root = PathBuf::from(backup_path)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(backup_path));
+    let storage_arc: Arc<dyn storage::Storage> = Arc::new(LocalStorage::new(&blob_storage_root));
+    let decrypt: Option<DecryptFn> =
+        keys.map(|k| -> DecryptFn { Arc::new(move |data: &[u8]| decrypt_arq7_object(data, &k)) });
+    use crate::format::arq7::Tree;
+    let parse_tree: TreeParseFn = Arc::new(|data: &[u8]| Tree::parse(data));
+    let cache = open_tree_cache(no_cache, cache_path, verbose)?;
+
+    let reader = storage::BlobReader::new(storage_arc.clone(), decrypt.clone());
+    // Unreadable subtrees under the requested folder are counted, not fatal:
+    // the rest of the folder is still restored and the count ends up in
+    // `files_failed`, which fails the command below.
+    let found = restore::collect_path_items(
+        &reader,
+        root_loc,
+        rel_path,
+        Path::new(dest),
+        cache.as_ref(),
+        &indicatif::ProgressBar::hidden(),
+        &parse_tree,
+    )?;
+    let items = found.items;
+    for it in &items {
+        println!(
+            "  {} ({} bytes){}",
+            it.dest_path.display(),
+            it.node.item_size,
+            if it.node.is_tree { " [dir]" } else { "" }
+        );
+    }
+
+    let engine = RestoreEngine::new(
+        storage_arc,
+        decrypt,
+        PathBuf::from(dest),
+        dry_run,
+        verbose,
+        cache,
+        parse_tree,
+        pack_concurrency,
+    );
+    let stats = engine.restore_items_with_tree_failures(items, found.tree_failures)?;
+    print_restore_stats(&stats, dry_run);
+    fail_if_items_failed(&stats)
 }
 
 /// Select the backup record matching the given timestamp, or the most recent
@@ -1803,6 +2489,110 @@ mod tests {
             arq_version: "7.0".to_owned(),
             is_complete: true,
         }
+    }
+
+    #[test]
+    fn rfc3339_roundtrip_and_offsets() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(parse_rfc3339("2026-11-01T12:50:00Z").unwrap(), 1793537400);
+        assert_eq!(format_rfc3339(1793537400), "2026-11-01T12:50:00Z");
+        assert_eq!(
+            parse_rfc3339("2026-11-01T13:50:00.5+01:00").unwrap(),
+            1793537400
+        );
+        assert_eq!(format_rfc3339(951782400), "2000-02-29T00:00:00Z");
+        assert!(parse_rfc3339("2026-13-01T00:00:00Z").is_err());
+        assert!(parse_rfc3339("yesterday").is_err());
+    }
+
+    #[test]
+    fn record_selectors() {
+        let folders = vec![(
+            "u".to_owned(),
+            "/x".to_owned(),
+            vec![make_record(100), make_record(200), make_record(300)],
+        )];
+        let mut folders = folders;
+        for r in &mut folders[0].2 {
+            r.root_tree_blob_loc = Some(crate::format::arq7::BlobLoc {
+                identifier: "x".into(),
+                is_packed: false,
+                is_large_pack: false,
+                relative_path: None,
+                offset: 0,
+                length: 0,
+                stretch_encryption_key: false,
+                compression_type: 0,
+                is_arq5_pack_entry: false,
+            });
+        }
+        let pick = |s: &str| {
+            select_record_by(&folders, &parse_record_selector(s).unwrap()).map(|r| r.timestamp)
+        };
+        assert_eq!(pick("latest"), Some(300));
+        assert_eq!(pick("200"), Some(200));
+        assert_eq!(pick("before:1970-01-01T00:04:20Z"), Some(200));
+        assert_eq!(pick("before:1970-01-01T00:01:40Z"), None); // strictly before 100
+        assert_eq!(pick("near:1970-01-01T00:02:30Z"), Some(100)); // tie -> earlier
+        assert!(parse_record_selector("soon").is_err());
+        // A fractional instant rounds up: a record at 00:01:40 is before 00:01:40.9.
+        assert_eq!(pick("before:1970-01-01T00:01:40.9Z"), Some(100));
+        assert_eq!(pick("before:1970-01-01T00:01:40.000Z"), None);
+    }
+
+    #[test]
+    fn rfc3339_rejects_days_that_do_not_exist() {
+        assert!(parse_rfc3339("2026-02-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2026-02-29T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2026-04-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2026-01-00T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2028-02-29T00:00:00Z").is_ok()); // leap year
+        assert!(parse_rfc3339("2000-02-29T00:00:00Z").is_ok()); // divisible by 400
+        assert!(parse_rfc3339("2100-02-29T00:00:00Z").is_err()); // divisible by 100 only
+    }
+
+    #[test]
+    fn first_matching_password_tries_whole_string_then_candidates() {
+        let accept = |good: &'static str| {
+            move |pw: &str| -> Result<String> {
+                if pw == good {
+                    Ok(pw.to_owned())
+                } else {
+                    bail!("wrong password: {}", pw.len())
+                }
+            }
+        };
+        // A two-line password file arrives joined with a comma.
+        assert_eq!(
+            first_matching_password("old,new", accept("new")).unwrap(),
+            "new"
+        );
+        // A password that itself contains a comma is tried whole first.
+        assert_eq!(
+            first_matching_password("a,b", accept("a,b")).unwrap(),
+            "a,b"
+        );
+        assert_eq!(
+            first_matching_password("solo", accept("solo")).unwrap(),
+            "solo"
+        );
+        // No match: the error is the one from the first (whole-string) attempt.
+        let err = first_matching_password("x,yy", accept("zzz")).unwrap_err();
+        assert_eq!(err.to_string(), "wrong password: 4");
+    }
+
+    #[test]
+    fn failed_items_fail_the_command() {
+        let mut stats = RestoreStats {
+            files_restored: 5,
+            dirs_created: 1,
+            bytes_written: 10,
+            files_failed: 0,
+        };
+        assert!(fail_if_items_failed(&stats).is_ok());
+        stats.files_failed = 2;
+        let err = fail_if_items_failed(&stats).unwrap_err();
+        assert_eq!(err.to_string(), "2 item(s) failed to restore");
     }
 
     #[test]

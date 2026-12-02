@@ -9,10 +9,13 @@ Fast, parallel restore tool for [Arq](https://www.arqbackup.com/) backups. Suppo
 - **Sort-by-pack restore** — sorts all files by pack location before restoring, achieving ~1× read amplification (vs 13× naive)
 - **Parallel restore** — configurable pack concurrency via Rayon
 - **Multiple compression formats** — LZ4, zlib/gzip, zstd
-- **Timestamp preservation** — restores mtime/atime from backup metadata
-- **Unix permissions** — restores file modes (owner/group/other rwx + sticky/setuid/setgid)
+- **Timestamp preservation** — restores mtime/atime from backup metadata, for files and directories
+- **Unix permissions** — restores file modes (owner/group/other rwx + sticky/setuid/setgid); directory modes are applied last, so a read-only directory does not block its own contents
+- **Symlinks** — restored as symlinks on Unix
 - **Scan command** — walks all snapshots across all backup sets, emits a deduplicated CSV for review before restoring
 - **Progress bar** — live progress with ETA during restore (suppressed automatically when not a TTY)
+- **Verify command** — read-only integrity check of an Arq 7 repository (HMAC, decrypt, decompress, blob identifier, pack ranges), with a per-file damage report
+- **Arq 7 tree version 4** — reads trees written by newer Arq 7 releases
 - **List backups** — inspect available backup records without restoring
 - **Password file** — `--password-file` reads passwords from a file (one per line) to avoid shell quoting issues with special characters
 - **jemalloc** — bounded RSS under heavy allocation workloads
@@ -65,11 +68,11 @@ same path across 300 snapshots appears as one row, not 300.
 | `path` | File path relative to the backup folder root |
 | `size_bytes` | File size |
 | `mtime` | Last-modified timestamp (UTC) |
-| `blob_sha` | SHA-256 of the file's first data blob (used to distinguish versions for `restore-from-csv`) |
+| `blob_sha` | Identifier of the file's first data blob only (used to distinguish versions for `restore-from-csv`); it is not a hash of the whole file. Empty for a zero-byte file |
 | `sources` | Semicolon-separated backup UUID(s) containing this file |
 | `first_seen` | Unix timestamp of earliest snapshot with this content |
 | `last_seen` | Unix timestamp of most recent snapshot with this content |
-| `snapshot_count` | Approximate number of snapshots containing this version |
+| `snapshot_count` | Number of snapshots containing this version |
 | `path_count` | How many distinct versions exist for this path (1 = never changed) |
 | `sha_count` | How many paths share this exact content (useful for detecting duplicates) |
 | `action` | Fill this in: `restore` to restore, leave blank to skip |
@@ -86,13 +89,26 @@ same path across 300 snapshots appears as one row, not 300.
 
 #### Scan performance
 
-The scan uses a persistent tree cache (same redb database as the restore tree cache).
-The first run reads every tree blob from storage; subsequent runs are nearly instant for
-unchanged subtrees. A `visited_trees` set per backup folder ensures that unchanged
+The scan reads every tree blob straight from the backup and does not use or create the tree cache. On a 431 GB plan (172 snapshots, `--filter "*.gitkeep"`) it took 208 s without a cache, against 5399 s with a cold cache and 1798 s with a warm one, so the cache cost more than it saved.
+A `visited_trees` set per backup folder ensures that unchanged
 directory subtrees shared across hundreds of snapshots are walked only once.
 
-On a 680-snapshot corpus (304 Arq5 + 376 Arq7) with ~555K unique files, a warm-cache
-scan completes in under 5 minutes at ~38 snapshots/second.
+### Restore one file or folder from one record (Arq7)
+
+`list` prints each record's date. `restore-path` reads only the trees along the path.
+
+```bash
+arqfastrestore restore-path \
+  --backup-path /path/to/plan-uuid --password-file /path/to/pw \
+  --record before:2026-11-01T12:50:00Z \
+  --path src/project/file.json --dest /tmp/out --cache-path /tmp/trees.redb --dry-run
+```
+
+`--record` is a Unix timestamp, `latest`, `before:<rfc3339>` (newest record strictly before) or `near:<rfc3339>`.
+The relative path is recreated under `--dest`. Drop `--dry-run` to write.
+
+Also accepted: `--threads`/`-j`, `--verbose` (timing and I/O statistics),
+`--pack-concurrency` and `--verify` (see below), plus `--no-cache`.
 
 ### Restore a backup
 
@@ -116,8 +132,63 @@ arqfastrestore restore \
 | `--pack-concurrency` | Pack groups to process in parallel (default: 1; use 4–8 for SSDs) |
 | `--dry-run` | Validate without writing any files |
 | `--verbose` | Print detailed timing and I/O statistics after restore |
-| `--cache-path` | Override tree cache location (default: `~/.cache/arqfastrestore/`) |
+| `--cache-path` | Override tree cache location (default: `~/Library/Caches/arqfastrestore/` on macOS, `~/.cache/arqfastrestore/` on Linux) |
 | `--no-cache` | Disable persistent tree cache |
+| `--verify` | Check every blob's content against its identifier while restoring; Arq 7 encrypted repos only. HMAC is always checked. Also available on `restore-path` and `restore-from-csv`. The identifier formula is calibrated on the repository's root trees first (same as `verify`); if it cannot be reproduced the identifier check is skipped with a warning instead of failing every file. |
+
+`restore`, `restore-path` and `restore-from-csv` exit with a non-zero status when any
+item failed, a directory tree could not be read, or (for `restore-from-csv`) a marked
+row was found in no snapshot. Everything that could be restored is still restored first.
+
+### Verify a repository (read-only)
+
+```bash
+arqfastrestore verify \
+  --backup-path /path/to/<plan-uuid> \
+  --password-file ~/.arq-password \
+  --report damage.csv
+```
+
+Nothing is written to the repository and nothing is restored. For every backup
+record it walks the tree (each distinct tree once) and checks every referenced blob:
+
+1. the pack/object file exists and `offset + length` fits inside it;
+2. the ARQO HMAC-SHA256 matches (checked before decryption);
+3. it decrypts and decompresses;
+4. the plaintext hashes to the blob identifier — `sha256(salt ‖ plaintext)`, with the
+   salt from `encryptedkeyset.dat`. The formula is confirmed against the repository's
+   root trees at start-up; if it cannot be reproduced the check is skipped with a warning.
+
+Backup records are also checked: unreadable records, `isComplete = false`, and
+`errorCount` / `backupRecordErrors` are reported. Damaged blobs are classified
+(`missing_file`, `out_of_range`, `read_error`, `not_arqo`, `hmac_mismatch`,
+`decrypt_error`, `decompress_error`, `identifier_mismatch`, `tree_parse_error`) and
+flagged when zero-filled or containing long zero runs (a bad sector replaced by zeros).
+Each damaged blob is mapped back to the files and snapshots that use it, so damaged
+data can be re-backed up.
+
+When the identifier formula is known, verify also reports damaged blobs whose
+identifier is stored intact at another location in the plan (a copy that passed every
+check, so its content is provably the same): the text report counts them, the JSON
+marks affected files `recoverable_from_copies`, and the CSV's `intact_copy` column
+names the copy as `<pack>@<offset>`. This is reporting only; nothing is repaired.
+
+| Flag | Description |
+|------|-------------|
+| `--backup-path` / `-b` | The plan directory (`<plan-uuid>`) |
+| `--password` / `--password-file` | Backup password |
+| `--threads` / `-j` | Worker threads |
+| `--latest N` | Verify only the newest N backup records (much faster) |
+| `--json` | Print the full report as JSON |
+| `--report FILE` | Write a CSV of damaged blobs and the files that use them |
+| `--max-files N` | Affected files to print in the text report (default 50) |
+| `--no-identifier-check` | Skip recomputing identifiers |
+
+Exit status: `0` clean, `2` damage found, `1` could not run (this includes no backup
+records found, an unreadable record directory and a `--report` file that cannot be
+written). A full run reads the
+whole repository once, and keeps one in-memory entry per distinct tree and blob
+(several GB of RAM for a multi-million-file repository).
 
 ### Examples
 
@@ -188,7 +259,7 @@ arqfastrestore rewrites the restore pipeline from scratch:
 | Cold (no cache) | 94s | — | — |
 | Warm (tree cache hit) | **7s** | 99.8% | 0.80× |
 
-Warm-cache small backups complete in seconds. The tree cache is automatically maintained at `~/.cache/arqfastrestore/trees.redb`.
+Warm-cache small backups complete in seconds. The tree cache is automatically maintained at `trees.redb` in the platform cache directory (`~/Library/Caches/arqfastrestore/` on macOS, `~/.cache/arqfastrestore/` on Linux).
 
 ### How it works
 
@@ -208,11 +279,11 @@ On small backups this achieves a 99%+ cache hit rate. For large backups, sort-by
 
 #### Tree cache
 
-On the first run, arqfastrestore parses every directory tree object from storage and writes them to a persistent local cache (`~/.cache/arqfastrestore/trees.redb`). On subsequent runs the tree walk completes in seconds instead of minutes, since no storage I/O is needed for directory metadata.
+On the first run, arqfastrestore parses every directory tree object from storage and writes them to a persistent local cache (`trees.redb` in `~/Library/Caches/arqfastrestore/` on macOS, `~/.cache/arqfastrestore/` on Linux). On subsequent runs the tree walk completes in seconds instead of minutes, since no storage I/O is needed for directory metadata.
 
 The cache is keyed by content hash, so it automatically stays valid across restores of the same backup. Use `--no-cache` to disable it, or `--cache-path` to relocate it.
 
-Cache writes are batched per snapshot (one `fdatasync` per snapshot rather than per tree object), which avoids the performance cliff of thousands of individual fsync calls during a first-run scan.
+Cache writes are batched: `scan` commits once per snapshot, and the restore commands flush to disk once every 2,000 trees and at the end of the walk, rather than once per tree object. This avoids the performance cliff of thousands of individual fsync calls on a first run.
 
 #### Arq5 snapshot history
 
@@ -229,7 +300,7 @@ For Arq5 backups, pack indexes (which map file SHA1 hashes to pack file location
 | `--threads N` | all CPUs | Rayon worker threads for parallel file restore. Reduce if restoring to a slow disk where parallelism hurts more than it helps. |
 | `--pack-concurrency N` | 1 | Pack groups to process in parallel. Use 1 (default) for spinning disks / SMB to avoid seek overhead. Use 4–8 for SSDs or fast network storage to keep the CPU pipeline saturated. |
 | `--no-cache` | off | Disables the persistent tree cache. Useful if the cache is stale or you want a clean run. |
-| `--cache-path PATH` | `~/.cache/arqfastrestore/` | Relocate the tree and pack index cache, e.g. to a fast local SSD when restoring from a remote share. |
+| `--cache-path PATH` | platform cache dir (see above) | Relocate the tree and pack index cache, e.g. to a fast local SSD when restoring from a remote share. |
 
 The in-memory pack cache size (currently hardcoded at 512 MB) is not yet configurable via CLI.
 
@@ -238,7 +309,7 @@ The in-memory pack cache size (currently hardcoded at 512 MB) is not yet configu
 ```
 src/
   lib.rs                     — Library facade (re-exports all modules)
-  main.rs                    — CLI entry point (list + scan + restore subcommands)
+  main.rs                    — CLI entry point (list + scan + restore + verify subcommands)
   crypto/
     mod.rs                   — Re-exports Arq5Keys, Arq7Keys, decrypt_* functions
     arq5.rs                  — Arq5 key derivation (PBKDF2-SHA1) + ARQO decryption
@@ -259,6 +330,8 @@ src/
     engine.rs                — RestoreEngine (three-phase sort-by-pack parallel restore)
     tree_walker.rs           — Sequential DFS tree walker
     tree_cache.rs            — Persistent redb-backed tree cache (with batch writes)
+  verify/
+    mod.rs                   — Read-only repository verifier (records, trees, blobs, damage impact)
   scan/
     mod.rs                   — Scan engine: walk all snapshots, emit deduplicated CSV
 ```
